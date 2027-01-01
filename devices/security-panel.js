@@ -1,4 +1,5 @@
 import RingSocketDevice from './base-socket-device.js'
+import PanelState, { panelReports, validTime } from './security-panel-state.js'
 import { allAlarmStates } from '@tsightler/ring-client-api'
 import utils from '../lib/utils.js'
 import state from '../lib/state.js'
@@ -11,7 +12,8 @@ export default class SecurityPanel extends RingSocketDevice {
 
         this.bypassCapableDevices = deviceInfo.bypassCapableDevices
 
-        this.panelData = this.device.data
+        this.panel = new PanelState(this.device.data)
+        this.attributeEvents = new Map()
         this.data = {
             publishedState: this.ringModeToMqttState(),
             attributes: {
@@ -23,7 +25,8 @@ export default class SecurityPanel extends RingSocketDevice {
                 lastArmedTime: '',
                 lastDisarmedBy: 'Unknown',
                 lastDisarmedTime: '',
-                targetState: this.ringModeToMqttState(this.panelData.mode),
+                targetState: this.ringModeToMqttState(this.panel.data.mode),
+                unconfirmedFields: [],
             }
         }
 
@@ -54,17 +57,13 @@ export default class SecurityPanel extends RingSocketDevice {
         }
 
         this.initAlarmAttributes()
+        this.scheduleExitDelay()
     }
 
     subscribeToDeviceUpdates() {
         const handleDocuments = message => {
-            // Multiple partial documents in one batch can share a timestamp.
-            const beforeBatch = this.panelData.lastUpdate
-            for (const item of message.body ?? []) {
-                const zid = item.device?.v1?.zid ?? item.general?.v2?.zid
-                if (zid === this.deviceId) {
-                    this.handlePanelUpdate(item, message, beforeBatch)
-                }
+            for (const report of panelReports(message, this.deviceId)) {
+                this.handlePanelUpdate(report, message.context)
             }
         }
         this.device.location.onDeviceList.subscribe(handleDocuments)
@@ -79,52 +78,75 @@ export default class SecurityPanel extends RingSocketDevice {
         })
     }
 
-    // Reconnects and batched updates can carry the mode without a mode-switch event.
-    handlePanelUpdate(panel, message, beforeBatch) {
-        // RingDevice merges even older documents before notifying subscribers.
-        // Keep accepted panel data separate so a later full publish cannot regress.
-        const update = { ...panel.general?.v2, ...panel.device?.v1 }
-        if (!['none', 'some', 'all'].includes(update.mode)) { delete update.mode }
-        const isList = message.msg === 'DeviceInfoDocGetList'
-        const impulse = !isList && panel.impulse?.v1?.find(i =>
-            /^security-panel\.(mode-switched\.(some|all|none)|exit-delay|alarm-cleared)$/.test(i.impulseType))
-        const timestamp = update.lastUpdate ?? (isList ? undefined : message.context?.eventOccurredTsMs)
-        if (timestamp != null && (!Number.isFinite(timestamp) || timestamp < this.panelData.lastUpdate)) { return }
-        // A list without a newer timestamp cannot supersede a dated panel update.
-        if (beforeBatch != null && (timestamp == null || timestamp === beforeBatch)) {
-            if (isList || (!impulse && update.mode && update.mode !== this.panelData.mode)) { return }
-        }
+    handlePanelUpdate(report, context) {
+        const update = this.panel.apply(report)
+        const attributes = this.data.attributes
+        const unconfirmed = [...this.panel.unconfirmed].sort()
+        let changed = unconfirmed.join() !== attributes.unconfirmedFields.join()
+        attributes.unconfirmedFields = unconfirmed
 
-        if (timestamp != null) {
-            update.lastUpdate = timestamp
-        } else {
-            delete update.lastUpdate
-        }
-        this.panelData = { ...this.panelData, ...update }
         if (update.mode) {
-            this.data.attributes.targetState = this.ringModeToMqttState(update.mode)
+            const target = this.ringModeToMqttState(update.mode)
+            changed ||= attributes.targetState !== target
+            attributes.targetState = target
         }
+        if (update.mode || 'transitionDelayEndTimestamp' in update) { this.scheduleExitDelay() }
         if (!this.isOnline()) { return }
-        if (impulse) { this.processAlarmMode(message, impulse.impulseType) }
-        this.publishState(update, impulse)
+
+        // State publication must not depend on the REST lookup for the user's name.
+        for (const type of report.impulses) {
+            let prefix
+            if (type === 'security-panel.alarm-cleared' && !this.panel.unconfirmed.has('alarmInfo') &&
+                (update.alarmInfo === null || update.alarmInfo?.state === 'all-clear')) {
+                prefix = 'alarmCleared'
+            } else if (update.mode && (type === 'security-panel.mode-switched.' + update.mode ||
+                type === 'security-panel.exit-delay')) {
+                prefix = update.mode === 'none' ? 'lastDisarmed' : 'lastArmed'
+            }
+            if (prefix) {
+                const key = prefix === 'alarmCleared' ? 'alarmInfo' : 'mode'
+                this.updateAlarmAttributes({ context }, prefix, this.panel.times.get(key)?.time)
+                changed = true
+            }
+        }
+        this.publishState(update, changed)
+    }
+
+    scheduleExitDelay() {
+        clearTimeout(this.exitTimer)
+        const { mode, transitionDelayEndTimestamp } = this.panel.data
+        const remaining = transitionDelayEndTimestamp - Date.now()
+        if (mode === 'none' || !validTime(transitionDelayEndTimestamp) || remaining <= 0) { return }
+        this.exitTimer = setTimeout(() => {
+            this.scheduleExitDelay()
+            this.finishExitDelay()
+        }, Math.min(remaining, 2147483647))
+        this.exitTimer.unref?.()
+    }
+
+    finishExitDelay() {
+        if (this.isOnline() && this.data.publishedState === 'arming' && this.ringModeToMqttState() !== 'arming') {
+            this.publishAlarmState()
+        }
     }
 
     publishAttributes() {
-        return super.publishAttributes(this.panelData)
+        return super.publishAttributes(this.panel.data)
     }
 
     // Convert Ring alarm modes to Home Assistant alarm control panel MQTT state
     ringModeToMqttState(mode) {
         // If using actual device mode, return arming/pending/triggered states
         if (!mode) {
-            if (['some', 'all'].includes(this.panelData.mode) && this.panelData.transitionDelayEndTimestamp > Date.now()) {
+            if (allAlarmStates.includes(this.panel.data.alarmInfo?.state)) {
+                return this.panel.data.alarmInfo.state === 'entry-delay' ? 'pending' : 'triggered'
+            }
+            if (['some', 'all'].includes(this.panel.data.mode) && this.panel.data.transitionDelayEndTimestamp > Date.now()) {
                 return 'arming'
-            } else if (allAlarmStates.includes(this.panelData.alarmInfo?.state)) {
-                return this.panelData.alarmInfo.state === 'entry-delay' ? 'pending' : 'triggered'
             }
         }
 
-        switch (mode ?? this.panelData.mode) {
+        switch (mode ?? this.panel.data.mode) {
             case 'none':
                 return 'disarmed'
             case 'some':
@@ -145,7 +167,7 @@ export default class SecurityPanel extends RingSocketDevice {
             ).length > 0
         )
         if (armEvents.length > 0) {
-            this.updateAlarmAttributes(armEvents[0], 'Armed')
+            this.updateAlarmAttributes(armEvents[0], 'lastArmed')
         }
 
         const disarmEvents = alarmEvents.filter(e =>
@@ -155,53 +177,33 @@ export default class SecurityPanel extends RingSocketDevice {
             ).length > 0
         )
         if (disarmEvents.length > 0) {
-            this.updateAlarmAttributes(disarmEvents[0], 'Disarmed')
+            this.updateAlarmAttributes(disarmEvents[0], 'lastDisarmed')
         }
     }
 
-    async updateAlarmAttributes(message, attrPrefix) {
+    async updateAlarmAttributes(message, attrPrefix, fallbackTime) {
         const context = message.context ?? {}
-        const timestamp = context.eventOccurredTsMs ?? Date.now()
-        let initiatingUser = context.initiatingEntityName || context.initiatingEntityType
+        const timestamp = validTime(context.eventOccurredTsMs) ? context.eventOccurredTsMs : (fallbackTime ?? Date.now())
+        const attributes = this.data.attributes
+        const event = { timestamp }
+        if (this.attributeEvents.get(attrPrefix)?.timestamp >= timestamp) { return }
+        this.attributeEvents.set(attrPrefix, event)
+        const initiatingUser = context.initiatingEntityName || context.initiatingEntityType
+        attributes[`${attrPrefix}By`] = initiatingUser
+        attributes[`${attrPrefix}Time`] = new Date(timestamp).toISOString()
 
-        if (context.initiatingEntityType === 'user' && context.initiatingEntityId) {
-            try {
-                const userInfo = await this.getUserInfo(context.initiatingEntityId)
-                if (userInfo) {
-                    initiatingUser = `${userInfo.firstName} ${userInfo.lastName}`
-                } else {
-                    throw new Error('Invalid user information was returned by API')
-                }
-            } catch (err) {
-                this.debug(err.message)
-                this.debug('Could not get user information from Ring API')
+        if (context.initiatingEntityType !== 'user' || !context.initiatingEntityId) { return }
+        try {
+            const user = await this.getUserInfo(context.initiatingEntityId)
+            if (!user || this.attributeEvents.get(attrPrefix) !== event) { return }
+            attributes[`${attrPrefix}By`] = `${user.firstName} ${user.lastName}`
+            if (this.isOnline()) {
+                this.finishExitDelay()
+                this.publishAlarmAttributes()
             }
-        }
-
-        // A later event can complete its user lookup first.
-        if (timestamp < Date.parse(this.data.attributes[`${attrPrefix}Time`])) { return }
-        this.data.attributes[`${attrPrefix}By`] = initiatingUser
-        this.data.attributes[`${attrPrefix}Time`] = new Date(timestamp).toISOString()
-    }
-
-    async processAlarmMode(message, impulseType) {
-        const alarmState = this.ringModeToMqttState()
-        switch (impulseType.split('.').pop()) {
-            case 'alarm-cleared':
-                await this.updateAlarmAttributes(message, 'alarmCleared')
-                break
-            case 'none':
-                await this.updateAlarmAttributes(message, 'lastDisarmed')
-                break
-            default:
-                await this.updateAlarmAttributes(message, 'lastArmed')
-        }
-
-        if (!this.isOnline() || alarmState !== this.ringModeToMqttState()) { return }
-        if (alarmState === this.data.publishedState) {
-            this.publishAlarmAttributes()
-        } else {
-            this.publishAlarmState()
+        } catch (err) {
+            this.debug(err.message)
+            this.debug('Could not get user information from Ring API')
         }
     }
 
@@ -222,25 +224,27 @@ export default class SecurityPanel extends RingSocketDevice {
         }
     }
 
-    publishState(update, impulse) {
+    publishState(update, attributesChanged = false) {
         const alarmState = this.ringModeToMqttState()
-        const stateChanged = alarmState !== 'unknown' && alarmState !== this.data.publishedState
-        const hasAlarmData = update && (update.mode || 'alarmInfo' in update || 'transitionDelayEndTimestamp' in update)
-        if (!update || ['pending', 'triggered'].includes(alarmState) || (!impulse && hasAlarmData && stateChanged)) {
+        if (!update || (alarmState !== 'unknown' && alarmState !== this.data.publishedState)) {
             this.publishAlarmState()
+        } else {
+            if (attributesChanged) { this.publishAlarmAttributes() }
+            if ('alarmInfo' in update) { this.publishAttributes() }
         }
 
-        const sirenState = (this.panelData.siren?.state === 'on') ? 'ON' : 'OFF'
+        const sirenState = (this.panel.data.siren?.state === 'on') ? 'ON' : 'OFF'
         this.mqttPublish(this.entity.siren.state_topic, sirenState)
 
-        if (utils.config().enable_panic) {
-            const policeState = this.panelData.alarmInfo?.state?.match(/burglar|panic/) ? 'ON' : 'OFF'
+        if (this.entity.police && this.entity.fire) {
+            const alarms = [...this.panel.alarms]
+            const policeState = alarms.some(state => /burglar|panic/.test(state)) ? 'ON' : 'OFF'
             if (policeState === 'ON') {
                 this.debug('Burglar alarm is triggered for ' + this.device.location.name)
             }
             this.mqttPublish(this.entity.police.state_topic, policeState)
 
-            const fireState = this.panelData.alarmInfo?.state?.match(/co|fire/) ? 'ON' : 'OFF'
+            const fireState = alarms.some(state => /co|fire/.test(state)) ? 'ON' : 'OFF'
             if (fireState === 'ON') {
                 this.debug('Fire alarm is triggered for ' + this.device.location.name)
             }
@@ -329,25 +333,27 @@ export default class SecurityPanel extends RingSocketDevice {
         // Check the return status and print some debugging for failed states
         if (!setAlarmSuccess) {
             this.debug('Alarm could not enter proper arming mode after all retries...Giving up!')
+        } else if (setAlarmSuccess === 'unconfirmed') {
+            this.debug('Could not confirm the requested mode. Stopping retries.')
         } else if (setAlarmSuccess == 'unknown') {
             this.debug('Unknown alarm arming mode requested.')
         }
     }
 
     async trySetAlarmMode(message, bypassDeviceIds) {
-        let alarmTargetMode
+        let alarmTargetMode, command
         this.debug(`Set alarm mode: ${message}`)
         switch(message.toLowerCase()) {
             case 'disarm':
-                this.device.location.disarm().catch(err => { this.debug(err) })
+                command = this.device.location.disarm()
                 alarmTargetMode = 'none'
                 break
             case 'arm_home':
-                this.device.location.armHome(bypassDeviceIds).catch(err => { this.debug(err) })
+                command = this.device.location.armHome(bypassDeviceIds)
                 alarmTargetMode = 'some'
                 break
             case 'arm_away':
-                this.device.location.armAway(bypassDeviceIds).catch(err => { this.debug(err) })
+                command = this.device.location.armAway(bypassDeviceIds)
                 alarmTargetMode = 'all'
                 break
             default:
@@ -355,9 +361,14 @@ export default class SecurityPanel extends RingSocketDevice {
                 return 'unknown'
         }
 
-        // Sleep a few seconds and check if alarm entered requested mode
-        await utils.sleep(1);
-        if (this.device.data.mode == alarmTargetMode) {
+        // The SDK resolves on its first matching update. If that disagrees
+        // with accepted panel data, avoid both a false success and a retry.
+        let acknowledged = false
+        command.then(() => { acknowledged = true }, err => { this.debug(err) })
+        await utils.sleep(1)
+        const matches = this.panel.data.mode === alarmTargetMode
+        if (this.panel.unconfirmed.has('mode') || acknowledged !== matches) { return 'unconfirmed' }
+        if (matches) {
             this.debug(`Alarm for location ${this.device.location.name} successfully entered ${message} mode`)
             return true
         } else {
