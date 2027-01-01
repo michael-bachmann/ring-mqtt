@@ -14,6 +14,10 @@ export default class RingSocketDevice extends RingDevice {
             mdl: this.device.deviceType
         }
 
+        this.subscribeToDeviceUpdates()
+    }
+
+    subscribeToDeviceUpdates() {
         this.device.onData.subscribe((data) => {
             if (this.isOnline()) { this.publishState(data) }
         })
@@ -78,49 +82,49 @@ export default class RingSocketDevice extends RingDevice {
     }
 
     // Publish device info
-    async publishAttributes() {
+    async publishAttributes(data = this.device.data) {
         // Get full set of device data and publish to info topic JSON attributes
         const attributes = {
-            ... this.device.data.hasOwnProperty('acStatus') ? { acStatus: this.device.data.acStatus } : {},
-            ... this.device.data.hasOwnProperty('alarmInfo') && this.device.data.alarmInfo !== null && this.device.data.alarmInfo.hasOwnProperty('state')
-                ? { alarmState: this.device.data.alarmInfo.state }
+            ... data.hasOwnProperty('acStatus') ? { acStatus: data.acStatus } : {},
+            ... data.hasOwnProperty('alarmInfo') && data.alarmInfo !== null && data.alarmInfo.hasOwnProperty('state')
+                ? { alarmState: data.alarmInfo.state }
                 : (this.device.deviceType === 'security-panel')
                     ? { alarmState: 'all-clear' } : {},
-            ... this.device.data.hasOwnProperty('batteryLevel')
-                ? { batteryLevel: this.device.data.batteryLevel === 99 ? 100 : this.device.data.batteryLevel } : {},
-            ... this.device.data.hasOwnProperty('batteryStatus') && this.device.data.batteryStatus !== 'none'
-                ? { batteryStatus: this.device.data.batteryStatus } : {},
-            ... (this.device.data.hasOwnProperty('auxBattery') && this.device.data.auxBattery.hasOwnProperty('level'))
-                ? { auxBatteryLevel: this.device.data.auxBattery.level === 99 ? 100 : this.device.data.auxBattery.level } : {},
-            ... (this.device.data.hasOwnProperty('auxBattery') && this.device.data.auxBattery.hasOwnProperty('status'))
-                ? { auxBatteryStatus: this.device.data.auxBattery.status } : {},
-            ... this.device.data.hasOwnProperty('brightness')
-                ? { brightness: this.device.data.brightness } : {},
-            ... this.device.data.hasOwnProperty('chirps') && this.device.deviceType == 'security-keypad'
-                ? { chirps: this.device.data.chirps } : {},
-            ... this.device.data.hasOwnProperty('commStatus')
-                ? { commStatus: this.device.data.commStatus } : {},
-            ... this.device.data.hasOwnProperty('firmwareUpdate')
-                ? { firmwareStatus: this.device.data.firmwareUpdate.state } : {},
-            ... this.device.data.hasOwnProperty('lastCommTime')
-                ? { lastCommTime: utils.getISOTime(this.device.data.lastCommTime) } : {},
-            ... this.device.data.hasOwnProperty('lastUpdate')
-                ? { lastUpdate: utils.getISOTime(this.device.data.lastUpdate) } : {},
-            ... this.device.data.hasOwnProperty('linkQuality')
-                ? { linkQuality: this.device.data.linkQuality } : {},
-            ... this.device.data.hasOwnProperty('powerSave')
-                ? { powerSave: this.device.data.powerSave } : {},
-            ... this.device.data.hasOwnProperty('serialNumber')
-                ? { serialNumber: this.device.data.serialNumber } : {},
-            ... this.device.data.hasOwnProperty('tamperStatus')
-                ? { tamperStatus: this.device.data.tamperStatus } : {},
-            ... this.device.data.hasOwnProperty('volume')
-                ? {volume: this.device.data.volume } : {},
-            ... this.device.data.hasOwnProperty('maxVolume')
-                ? {maxVolume: this.device.data.maxVolume } : {},
-            ... this.device.data.hasOwnProperty('networkConnection') && this.device.data.networkConnection === 'wlan0'
-                && this.device.data.hasOwnProperty('networks') && this.device.data.networks.hasOwnProperty('wlan0')
-                    ? { wirelessNetwork: this.device.data.networks.wlan0.ssid, wirelessSignal: this.device.data.networks.wlan0.rssi } : {}
+            ... data.hasOwnProperty('batteryLevel')
+                ? { batteryLevel: data.batteryLevel === 99 ? 100 : data.batteryLevel } : {},
+            ... data.hasOwnProperty('batteryStatus') && data.batteryStatus !== 'none'
+                ? { batteryStatus: data.batteryStatus } : {},
+            ... (data.hasOwnProperty('auxBattery') && data.auxBattery.hasOwnProperty('level'))
+                ? { auxBatteryLevel: data.auxBattery.level === 99 ? 100 : data.auxBattery.level } : {},
+            ... (data.hasOwnProperty('auxBattery') && data.auxBattery.hasOwnProperty('status'))
+                ? { auxBatteryStatus: data.auxBattery.status } : {},
+            ... data.hasOwnProperty('brightness')
+                ? { brightness: data.brightness } : {},
+            ... data.hasOwnProperty('chirps') && this.device.deviceType == 'security-keypad'
+                ? { chirps: data.chirps } : {},
+            ... data.hasOwnProperty('commStatus')
+                ? { commStatus: data.commStatus } : {},
+            ... data.hasOwnProperty('firmwareUpdate')
+                ? { firmwareStatus: data.firmwareUpdate.state } : {},
+            ... data.hasOwnProperty('lastCommTime')
+                ? { lastCommTime: utils.getISOTime(data.lastCommTime) } : {},
+            ... data.hasOwnProperty('lastUpdate')
+                ? { lastUpdate: utils.getISOTime(data.lastUpdate) } : {},
+            ... data.hasOwnProperty('linkQuality')
+                ? { linkQuality: data.linkQuality } : {},
+            ... data.hasOwnProperty('powerSave')
+                ? { powerSave: data.powerSave } : {},
+            ... data.hasOwnProperty('serialNumber')
+                ? { serialNumber: data.serialNumber } : {},
+            ... data.hasOwnProperty('tamperStatus')
+                ? { tamperStatus: data.tamperStatus } : {},
+            ... data.hasOwnProperty('volume')
+                ? {volume: data.volume } : {},
+            ... data.hasOwnProperty('maxVolume')
+                ? {maxVolume: data.maxVolume } : {},
+            ... data.hasOwnProperty('networkConnection') && data.networkConnection === 'wlan0'
+                && data.hasOwnProperty('networks') && data.networks.hasOwnProperty('wlan0')
+                    ? { wirelessNetwork: data.networks.wlan0.ssid, wirelessSignal: data.networks.wlan0.rssi } : {}
         }
         this.mqttPublish(this.entity.info.state_topic, JSON.stringify(attributes), 'attr')
         this.publishAttributeEntities(attributes)
