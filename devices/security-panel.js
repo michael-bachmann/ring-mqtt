@@ -54,6 +54,22 @@ export default class SecurityPanel extends RingSocketDevice {
 
         this.initAlarmAttributes()
 
+        // A reconnect can refresh the device list without replaying mode-switch events.
+        // The Ring client has already merged the list into device.data at this point.
+        this.device.location.onDeviceList.subscribe(({ body }) => {
+            const panel = body?.find(item => item.general?.v2?.zid === this.deviceId)
+            const mode = panel?.device?.v1?.mode
+            if (!mode) { return }
+
+            const alarmState = this.ringModeToMqttState()
+            if (['unknown', 'pending', 'triggered'].includes(alarmState)) { return }
+
+            this.data.attributes.targetState = this.ringModeToMqttState(mode)
+            if (this.isOnline() && alarmState !== this.data.publishedState) {
+                this.publishAlarmState()
+            }
+        })
+
         // Listen to raw data updates for all devices and pick out
         // arm/disarm and countdown events for this security panel
         this.device.location.onDataUpdate.subscribe(async (message) => {
